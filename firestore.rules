@@ -1,0 +1,130 @@
+rules_version = '2';
+
+// قواعد أمان نظام الحضور - قسم المحاسبة
+// -----------------------------------------------------------------------------
+// المبدأ: القراءة العامة مسموحة فقط لما تحتاجه بوابة الطالب (الحضور والطلبة والضوابط).
+// الكتابة لا تُقبل إلا بعد إثبات الرمز السري، والتحقق من الرمز يجري هنا داخل القواعد
+// مقابل مجموعات لا يمكن لأي متصفح قراءتها (secrets / prof_secrets).
+//
+//   secrets/admin              : { pin }                 رمز رئاسة القسم      (لا قراءة لأحد)
+//   prof_secrets/{اسم الأستاذ} : { pin, subjects:[ids] } رمز الأستاذ ومواده   (قراءة رئيس القسم فقط)
+//   admin_logins/{uid}         : { pin }                 جلسة رئيس القسم      (لصاحبها فقط)
+//   prof_logins/{uid}          : { prof, pin }           جلسة الأستاذ         (لصاحبها فقط)
+//
+// أي جلسة تبقى صالحة فقط ما دام رمزها يطابق الرمز الحالي في السحابة، فتغيير الرمز يُسقط الجلسات القديمة.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    // رئيس القسم: له جلسة، ورمز الجلسة يطابق الرمز الحالي
+    function isAdmin() {
+      return signedIn()
+        && exists(/databases/$(database)/documents/admin_logins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/admin_logins/$(request.auth.uid)).data.pin
+           == get(/databases/$(database)/documents/secrets/admin).data.pin;
+    }
+
+    // أستاذ مخوّل بمادة معيّنة
+    function isProfOfSubject(subjectId, profName) {
+      return signedIn()
+        && exists(/databases/$(database)/documents/prof_logins/$(request.auth.uid))
+        && get(/databases/$(database)/documents/prof_logins/$(request.auth.uid)).data.prof == profName
+        && exists(/databases/$(database)/documents/prof_secrets/$(profName))
+        && get(/databases/$(database)/documents/prof_logins/$(request.auth.uid)).data.pin
+           == get(/databases/$(database)/documents/prof_secrets/$(profName)).data.pin
+        && subjectId in get(/databases/$(database)/documents/prof_secrets/$(profName)).data.subjects;
+    }
+
+    function validSession(sid) {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['id', 'subjectId', 'subjectName', 'stage', 'professor', 'actualShift', 'section', 'date', 'topic', 'records', 'updatedAt'])
+        && d.keys().hasAll(['id', 'subjectId', 'stage', 'professor', 'actualShift', 'section', 'date', 'records'])
+        && d.subjectId is string && d.stage is string && d.professor is string
+        && d.actualShift is string && d.section is string && d.date is string
+        && d.records is map && d.records.size() <= 400
+        && d.id == sid
+        && sid == d.subjectId + '_' + d.stage + '_' + d.actualShift + '_' + d.section + '_' + d.date
+        && (!('topic' in d) || (d.topic is string && d.topic.size() <= 300))
+        && (!('subjectName' in d) || (d.subjectName is string && d.subjectName.size() <= 200));
+    }
+
+    // ---------------- سجلات الحضور ----------------
+    match /attendance_sessions/{sid} {
+      allow read: if true;
+      allow create, update: if validSession(sid)
+        && (isAdmin() || isProfOfSubject(request.resource.data.subjectId, request.resource.data.professor));
+      allow delete: if isAdmin();
+    }
+
+    // ---------------- قوائم الطلبة (مستند لكل مرحلة) ----------------
+    match /students/{stageDoc} {
+      allow read: if true;
+      allow create, update: if isAdmin()
+        && request.resource.data.keys().hasOnly(['list', 'updatedAt'])
+        && request.resource.data.list is list
+        && request.resource.data.list.size() <= 1500;
+      allow delete: if isAdmin();
+    }
+
+    // ---------------- ضوابط الساعات والنسب ----------------
+    match /config/{docId} {
+      allow read: if true;
+      allow create, update: if isAdmin() && docId == 'settings' && request.resource.data.size() <= 12;
+      allow delete: if false;
+    }
+
+    // ---------------- الأسرار (لا يقرؤها أي متصفح) ----------------
+    match /secrets/{docId} {
+      allow read: if false;
+      allow create, update: if isAdmin() && docId == 'admin'
+        && request.resource.data.keys().hasOnly(['pin'])
+        && request.resource.data.pin is string
+        && request.resource.data.pin.size() >= 8
+        && request.resource.data.pin.size() <= 32;
+      allow delete: if false;
+    }
+
+    match /prof_secrets/{profName} {
+      allow read: if isAdmin();
+      allow create, update: if isAdmin()
+        && request.resource.data.keys().hasOnly(['pin', 'subjects'])
+        && request.resource.data.pin is string
+        && request.resource.data.pin.size() >= 4
+        && request.resource.data.pin.size() <= 32
+        && request.resource.data.subjects is list
+        && request.resource.data.subjects.size() <= 40;
+      allow delete: if isAdmin();
+    }
+
+    // ---------------- جلسات الدخول (التحقق من الرمز يتم هنا) ----------------
+    match /admin_logins/{uid} {
+      allow read, delete: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['pin'])
+        && request.resource.data.pin is string
+        && request.resource.data.pin == get(/databases/$(database)/documents/secrets/admin).data.pin;
+    }
+
+    match /prof_logins/{uid} {
+      allow read, delete: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['prof', 'pin'])
+        && request.resource.data.keys().hasAll(['prof', 'pin'])
+        && request.resource.data.prof is string
+        && request.resource.data.pin is string
+        && request.resource.data.prof.size() <= 120
+        && !request.resource.data.prof.matches('.*/.*')
+        && exists(/databases/$(database)/documents/prof_secrets/$(request.resource.data.prof))
+        && request.resource.data.pin
+           == get(/databases/$(database)/documents/prof_secrets/$(request.resource.data.prof)).data.pin;
+    }
+
+    // أي مسار آخر: مرفوض
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
